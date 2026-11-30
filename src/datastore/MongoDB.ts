@@ -3,6 +3,12 @@ Ported to the MongoDB Node.js driver 6/7 API: every collection call returns a pr
 collection.update() is gone (updateOne / updateMany), ObjectID is ObjectId, and MongoClient takes no useUnifiedTopology option.
 Return values keep the shape the callers already get: insert -> number inserted, update -> number matched, remove -> the delete result.
 */
+// driver 3 returned { result: { n, ok }, deletedCount, ... } from a delete; keep those fields for the callers of
+// DataStore.deleteInstances / InstanceLocker.release / API.deleteInstances (deletedCount is the only one driver 7 still returns)
+function legacyDeleteResult(r) {
+    return { result: { n: r.deletedCount, ok: 1 }, deletedCount: r.deletedCount };
+}
+
 class MongoDB {
     client;
     dbConfig;
@@ -120,11 +126,14 @@ class MongoDB {
         const collection = db.collection(collName);
         // collection.update() was removed from the driver: it updated one document unless options.multi was set
         const { multi, ...updateOptions } = options;
+        const hasOperators = Object.keys(updateObject || {}).some((k) => k.startsWith('$'));
         this.profilerStart('>mongo.update:'+collName);
         try {
             const result = multi
                 ? await collection.updateMany(query, updateObject, updateOptions)
-                : await collection.updateOne(query, updateObject, updateOptions);
+                : (hasOperators
+                    ? await collection.updateOne(query, updateObject, updateOptions)
+                    : await collection.replaceOne(query, updateObject, updateOptions)); // a document without operators replaces, as before
             const n = result.matchedCount + result.upsertedCount;
             this.logger.log(" updated " + n);
             return n;
@@ -147,7 +156,7 @@ class MongoDB {
         try {
             const result = await collection.deleteMany(query);
             this.logger.log("remove done for  " + result.deletedCount + " docs in " + collName);
-            return result;
+            return legacyDeleteResult(result);
         }
         catch (err) {
             this.logger.log("error " + err);
@@ -172,7 +181,7 @@ class MongoDB {
         try {
             const result = await collection.deleteOne({ _id: _id });
             this.logger.log("remove done for " + id + " >" + result.deletedCount );
-            return result;
+            return legacyDeleteResult(result);
         }
         catch (err) {
             this.logger.log("error " + err);
