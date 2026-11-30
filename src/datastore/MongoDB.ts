@@ -1,7 +1,7 @@
 /*
-Replace update() with updateOne(), updateMany(), or replaceOne()
-Replace remove() with deleteOne() or deleteMany().
-Replace count() with countDocuments(), unless you want to count how many documents are in the whole collection(no filter).In the latter case, use estimatedDocumentCount().
+Ported to the MongoDB Node.js driver 6/7 API: every collection call returns a promise (the callback forms were removed in driver 5),
+collection.update() is gone (updateOne / updateMany), ObjectID is ObjectId, and MongoClient takes no useUnifiedTopology option.
+Return values keep the shape the callers already get: insert -> number inserted, update -> number matched, remove -> the delete result.
 */
 class MongoDB {
     client;
@@ -11,7 +11,7 @@ class MongoDB {
     constructor(dbConfig,logger) {
         this.dbConfig = dbConfig;
         this.logger = logger;
-        
+
     }
     profilerStart(operation) {
         if (process.env.ENABLE_PROFILER === 'true')
@@ -36,31 +36,18 @@ class MongoDB {
 
         const db = client.db(dbName);
         const collection = db.collection(collName);
-        const self=this;
 
-        return new Promise(function (resolve, reject) {
+        let cursor;
+        this.profilerStart('>mongo.find:'+collName);
+        if (projection)
+            cursor = collection.find(qry).project(projection);
+        else if (sort)
+            cursor = collection.find(qry).sort(sort);
+        else
+            cursor = collection.find(qry);
 
-            // Use connect method to connect to the Server
-
-            let cursor;
-            self.profilerStart('>mongo.find:'+collName);
-            if (projection)
-                cursor = collection.find(qry).project(projection);
-            else if (sort)
-                cursor = collection.find(qry).sort(sort);
-            else 
-                cursor = collection.find(qry);
-            
-            self.profilerEnd();
-            cursor.toArray(function (err, docs) {
-                // Do async job
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(docs);
-                }
-            })
-        })
+        this.profilerEnd();
+        return await cursor.toArray();
     }
 
     // db.collection.createIndex( { "a.loc": 1, "a.qty": 1 }, { unique: true } )
@@ -71,23 +58,18 @@ class MongoDB {
         const db = client.db(dbName);
         const collection = db.collection(collName);
 
-        return new Promise(function (resolve, reject) {
-
-            collection.createIndex(index, unique , function (err, result) {
-                if (err) {
-                    if (err.code==85)
-                        console.log('index for '+JSON.stringify(index)+' already exists for collection "'+collName+'"' );
-                    else
-                        console.log('error',err);
-                    resolve(null);
-                } else 
-                    {
-                    //  self.logger.log(" inserted " + result.result);
-                    console.log('index named "'+result+'" was created for collection "'+collName+'"');
-                    resolve(result);
-                }
-            });
-        });
+        try {
+            const result = await collection.createIndex(index, unique);
+            console.log('index named "'+result+'" was created for collection "'+collName+'"');
+            return result;
+        }
+        catch (err) {
+            if (err.code==85)
+                console.log('index for '+JSON.stringify(index)+' already exists for collection "'+collName+'"' );
+            else
+                console.log('error',err);
+            return null;
+        }
 
     }
     async insert(dbName, collName, docs) {
@@ -99,21 +81,14 @@ class MongoDB {
         const collection = db.collection(collName);
         // Insert some documents
 
-        let self = this;
-        return new Promise(function (resolve, reject) {
-
-            self.profilerStart('>mongo.insert:'+collName);
-            collection.insertMany(docs, function (err, result) {
-                self.profilerEnd();
-                if (err) {
-                    reject(err);
-                } else {
-                    // self.logger.log(" inserted " + result.result.n);
-    //                console.log(result);
-                    resolve(result.result.n);
-                }
-            });
-        });
+        this.profilerStart('>mongo.insert:'+collName);
+        try {
+            const result = await collection.insertMany(docs);
+            return result.insertedCount;
+        }
+        finally {
+            this.profilerEnd();
+        }
 
     }
 
@@ -125,46 +100,38 @@ class MongoDB {
         const db = client.db(dbName);
         const collection = db.collection(collName);
         // Insert some documents
-        let self = this;
-        return new Promise(function (resolve, reject) {
-
-            self.profilerStart('>mongo.update:'+collName);
-            collection.updateOne(query, updateObject, options, 
-                function (err, result) {
-                self.profilerEnd();
-
-                if (err) {
-                    reject(err);
-                } else {
-                    self.logger.log(" updated " + JSON.parse(result).n );
-                    resolve(JSON.parse(result).n );
-                }
-            });
-        });
+        this.profilerStart('>mongo.update:'+collName);
+        try {
+            const result = await collection.updateOne(query, updateObject, options);
+            const n = result.matchedCount + result.upsertedCount; // driver 3 reported n = matched or upserted
+            this.logger.log(" updated " + n );
+            return n;
+        }
+        finally {
+            this.profilerEnd();
+        }
     }
-    async update2(dbName, collName, query, updateObject, options = {}) {
+    async update2(dbName, collName, query, updateObject, options: any = {}) {
 
         var client = await this.getClient();
 
         // Get the documents collection
         const db = client.db(dbName);
         const collection = db.collection(collName);
-        // Insert some documents
-        let self = this;
-        return new Promise(function (resolve, reject) {
-
-            self.profilerStart('>mongo.update:'+collName);
-            collection.update(query, updateObject, options,
-                function (err, result) {
-                    self.profilerEnd();
-                    if (err) {
-                        reject(err);
-                    } else {
-                        self.logger.log(" updated " + JSON.parse(result).n);
-                        resolve(JSON.parse(result).n);
-                    }
-                });
-        });
+        // collection.update() was removed from the driver: it updated one document unless options.multi was set
+        const { multi, ...updateOptions } = options;
+        this.profilerStart('>mongo.update:'+collName);
+        try {
+            const result = multi
+                ? await collection.updateMany(query, updateObject, updateOptions)
+                : await collection.updateOne(query, updateObject, updateOptions);
+            const n = result.matchedCount + result.upsertedCount;
+            this.logger.log(" updated " + n);
+            return n;
+        }
+        finally {
+            this.profilerEnd();
+        }
     }
 
     async remove(dbName, collName, query) {
@@ -176,25 +143,19 @@ class MongoDB {
         const collection = db.collection(collName);
         // Insert some documents
 
-        let self = this;
-        return new Promise(function (resolve, reject) {
-
-            self.profilerStart('>mongo.remove:'+collName);
-            collection.deleteMany(query,
-                function (err, result) {
-                    self.profilerEnd();
-
-                    if (err) {
-                        self.logger.log("error " + err);
-                        reject(err);
-                    } else {
-
-                        self.logger.log("remove done for  " + JSON.parse(result).n + " docs in " + collName);
-
-                        resolve(result);
-                    }
-                });
-        });
+        this.profilerStart('>mongo.remove:'+collName);
+        try {
+            const result = await collection.deleteMany(query);
+            this.logger.log("remove done for  " + result.deletedCount + " docs in " + collName);
+            return result;
+        }
+        catch (err) {
+            this.logger.log("error " + err);
+            throw err;
+        }
+        finally {
+            this.profilerEnd();
+        }
     }
 
     async removeById(dbName,collName,id) {
@@ -206,44 +167,33 @@ class MongoDB {
         const collection = db.collection(collName);
         // Insert some documents
 
-        let self = this;
-        return new Promise(function (resolve, reject) {
-
-            const MongoDb = require('mongodb');
-            collection.deleteOne({ _id: new MongoDb.ObjectID(id) },
-                 function (err, result) {
-                if (err) {
-                    self.logger.log("error " + err);
-                    reject(err);
-                } else {
-
-                    self.logger.log("remove done for " + id + " >" + JSON.parse(result).n );
-
-                    resolve(result);
-                }
-            });
-        });
+        const MongoDb = require('mongodb');
+        const _id = new MongoDb.ObjectId(id);
+        try {
+            const result = await collection.deleteOne({ _id: _id });
+            this.logger.log("remove done for " + id + " >" + result.deletedCount );
+            return result;
+        }
+        catch (err) {
+            this.logger.log("error " + err);
+            throw err;
+        }
     }
 
     async connect() {
-        // Return new promise 
         const MongoClient = require('mongodb').MongoClient;
 
-        const client = new MongoClient(this.dbConfig.db_url , { useUnifiedTopology: true });
+        const client = new MongoClient(this.dbConfig.db_url);
 
-    return new Promise(function (resolve, reject) {
-
-        // Use connect method to connect to the Server
-        client.connect(function (err) {
-            // Do async job
-            if (err) {
-                reject(err);
-                client.close();
-            } else {
-                resolve(client);
-            }
-        })
-    })
+        try {
+            // Use connect method to connect to the Server
+            await client.connect();
+            return client;
+        }
+        catch (err) {
+            await client.close().catch(() => { });
+            throw err;
+        }
     }
 }
 
